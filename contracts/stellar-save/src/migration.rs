@@ -1,5 +1,6 @@
+use crate::storage::PersistentWrite;
 use crate::{
-    error::StellarSaveError,
+    errors::ContractError as StellarSaveError,
     storage::{StorageKeyBuilder, STORAGE_VERSION},
 };
 use soroban_sdk::{symbol_short, Address, Env, Symbol};
@@ -45,9 +46,7 @@ pub fn migrate(env: &Env) -> Result<(), StellarSaveError> {
     // }
 
     // Update storage version to current
-    env.storage()
-        .persistent()
-        .set(&version_key, &STORAGE_VERSION);
+    env.set_persistent(&version_key, &STORAGE_VERSION);
 
     Ok(())
 }
@@ -66,13 +65,13 @@ fn migrate_v1_to_v2(env: &Env) -> Result<(), StellarSaveError> {
     // Set emergency pause to false (not paused)
     let pause_key = StorageKeyBuilder::emergency_pause();
     if !env.storage().persistent().has(&pause_key) {
-        env.storage().persistent().set(&pause_key, &false);
+        env.set_persistent(&pause_key, &false);
     }
 
     // Initialize reentrancy guard to false (not locked)
     let guard_key = StorageKeyBuilder::reentrancy_guard();
     if !env.storage().persistent().has(&guard_key) {
-        env.storage().persistent().set(&guard_key, &false);
+        env.set_persistent(&guard_key, &false);
     }
 
     // Migrate existing groups to ensure they have all required v2 fields
@@ -105,13 +104,13 @@ fn migrate_group_v1_to_v2(env: &Env, group_id: u64) -> Result<(), StellarSaveErr
     // Initialize group balance if not present
     let balance_key = StorageKeyBuilder::group_balance(group_id);
     if !env.storage().persistent().has(&balance_key) {
-        env.storage().persistent().set(&balance_key, &0i128);
+        env.set_persistent(&balance_key, &0i128);
     }
 
     // Initialize total paid out if not present
     let paid_out_key = StorageKeyBuilder::group_total_paid_out(group_id);
     if !env.storage().persistent().has(&paid_out_key) {
-        env.storage().persistent().set(&paid_out_key, &0i128);
+        env.set_persistent(&paid_out_key, &0i128);
     }
 
     Ok(())
@@ -126,9 +125,7 @@ pub fn initialize_storage_version(env: &Env) {
 
     // Only set if not already present (avoid overwriting during upgrades)
     if !env.storage().persistent().has(&version_key) {
-        env.storage()
-            .persistent()
-            .set(&version_key, &STORAGE_VERSION);
+        env.set_persistent(&version_key, &STORAGE_VERSION);
     }
 }
 
@@ -456,6 +453,106 @@ mod tests {
         set_contract_version(&env, 42);
         assert_eq!(get_contract_version(&env), 42);
     }
+
+    // ── Issue #2255: state preservation across a schema migration ─────────────
+
+    #[test]
+    fn test_migration_preserves_state_and_stamps_version() {
+        use crate::types::ContractConfig;
+
+        let env = Env::default();
+        let contract_id = env.register(crate::StellarSaveContract, ());
+        let creator = Address::generate(&env);
+        let admin = Address::generate(&env);
+
+        // ── Seed v1 state: one group, its member list, config and a balance.
+        let group_id = 7u64;
+        let group = Group::new(
+            &env,
+            group_id,
+            creator.clone(),
+            100_000_000,
+            604_800,
+            5,
+            2,
+            42,
+            0,
+        );
+        let group_key = StorageKeyBuilder::group_data(group_id);
+        let members_key = StorageKeyBuilder::group_members(group_id);
+        let config_key = StorageKeyBuilder::contract_config();
+        let total_groups_key = StorageKeyBuilder::total_groups();
+        let balance_key = StorageKeyBuilder::group_balance(group_id);
+
+        let mut members: soroban_sdk::Map<u32, Address> = soroban_sdk::Map::new(&env);
+        members.set(0, creator.clone());
+
+        let config = ContractConfig {
+            admin: admin.clone(),
+            min_contribution: 1,
+            max_contribution: i128::MAX,
+            min_members: 2,
+            max_members: 20,
+            min_cycle_duration: 1,
+            max_cycle_duration: u64::MAX,
+            treasury: None,
+            creation_fee: 0,
+        };
+
+        // All storage access (including `migrate`) must run inside the
+        // contract's storage context.
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(&group_key, &group);
+            env.storage().persistent().set(&members_key, &members);
+            env.storage().persistent().set(&config_key, &config);
+            env.storage().persistent().set(&total_groups_key, &1u64);
+            // A pre-existing balance migration must NOT clobber.
+            env.storage().persistent().set(&balance_key, &5_000_000i128);
+
+            // ── Migrate v1 → current.
+            assert_eq!(get_storage_version(&env), 1);
+            assert!(migrate(&env).is_ok());
+            assert_eq!(get_storage_version(&env), STORAGE_VERSION);
+
+            // Group data preserved verbatim.
+            let migrated: Group = env.storage().persistent().get(&group_key).unwrap();
+            assert_eq!(migrated.id, group.id);
+            assert_eq!(migrated.creator, group.creator);
+            assert_eq!(migrated.contribution_amount, group.contribution_amount);
+            assert_eq!(migrated.cycle_duration, group.cycle_duration);
+
+            // Member list preserved.
+            let migrated_members: soroban_sdk::Map<u32, Address> = env
+                .storage()
+                .persistent()
+                .get(&members_key)
+                .unwrap();
+            assert_eq!(migrated_members.get(0).unwrap(), creator);
+
+            // Contract config preserved.
+            let migrated_config: ContractConfig =
+                env.storage().persistent().get(&config_key).unwrap();
+            assert_eq!(migrated_config.admin, admin);
+
+            // Existing balance preserved (migration only initialises missing fields).
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, i128>(&balance_key)
+                    .unwrap(),
+                5_000_000
+            );
+
+            // Newly added v2 field initialised.
+            let guard_key = StorageKeyBuilder::reentrancy_guard();
+            assert!(
+                !env.storage()
+                    .persistent()
+                    .get::<_, bool>(&guard_key)
+                    .unwrap()
+            );
+        });
+    }
 }
 
 // ─── Contract binary version (upgrade guard — Issue #72) ─────────────────────
@@ -506,10 +603,10 @@ pub fn initialize_contract_version(env: &Env) {
 pub fn require_upgrade_version_guard(
     env: &Env,
     new_version: u32,
-) -> Result<(), crate::error::StellarSaveError> {
+) -> Result<(), crate::errors::ContractError> {
     let current = get_contract_version(env);
     if new_version <= current {
-        return Err(crate::error::StellarSaveError::InvalidState);
+        return Err(crate::errors::ContractError::InvalidState);
     }
     Ok(())
 }
@@ -517,8 +614,9 @@ pub fn require_upgrade_version_guard(
 /// Executes a versioned contract upgrade:
 /// 1. Validates `new_version > current_version` (guard).
 /// 2. Writes the new Wasm hash via `env.deployer().update_current_contract_wasm`.
-/// 3. Persists the new version in storage.
-/// 4. Emits a `ContractUpgraded` event.
+/// 3. Brings any pending storage-schema data forward via `migrate`.
+/// 4. Persists the new version in storage.
+/// 5. Emits a `ContractUpgraded` event.
 ///
 /// # Arguments
 /// * `env`         – Soroban environment
@@ -528,12 +626,20 @@ pub fn require_upgrade_version_guard(
 ///
 /// # Errors
 /// - `StellarSaveError::InvalidState` – version guard rejects the upgrade
+///
+/// # Note on migrations
+/// `migrate` runs under the *current* (pre-upgrade) binary during this
+/// invocation; `update_current_contract_wasm` only takes effect on the next
+/// invocation. This flushes any schema migrations the old binary knows about so
+/// no data is left behind. Schema changes introduced by the *new* binary must
+/// be completed by the admin calling `migrate_storage` (or by a migration step
+/// wired into the new entry-points).
 pub fn execute_upgrade(
     env: &Env,
     admin: Address,
     new_wasm: soroban_sdk::BytesN<32>,
     new_version: u32,
-) -> Result<(), crate::error::StellarSaveError> {
+) -> Result<(), crate::errors::ContractError> {
     let old_version = get_contract_version(env);
 
     // Guard: reject downgrade or double-upgrade
@@ -541,6 +647,9 @@ pub fn execute_upgrade(
 
     // Apply the Wasm upgrade
     env.deployer().update_current_contract_wasm(new_wasm);
+
+    // Flush pending storage-schema migrations so state is carried across.
+    migrate(env)?;
 
     // Persist the new version
     set_contract_version(env, new_version);

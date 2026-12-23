@@ -1,4 +1,17 @@
 #![no_std]
+#![warn(clippy::pedantic)]
+// Pedantic lints are warnings in this contract. These exceptions keep the
+// generated Soroban-style API and existing numeric compatibility readable.
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::module_name_repetitions,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
 
 //! # Stellar-Save Smart Contract
 //!
@@ -13,21 +26,27 @@
 //!
 //! ## Upgrade / migration path
 //!
-//! `stellar-save` is **not upgradeable in place**. The contract exposes no
-//! `upgrade`, `migrate`, or admin-gated WASM-replacement entrypoint, and the
-//! deployed contract address is immutable once installed. This is an explicit
-//! design constraint: pool, contribution, and payout storage are keyed by the
-//! contract instance, so replacing the WASM would silently orphan existing
-//! storage data.
+//! `stellar-save` **is upgradeable in place** by the contract admin:
 //!
-//! Because there is no in-place upgrade path, there is no migration test to
-//! write for an upgrade simulation. Any future version must be deployed as a
-//! new contract address, and existing state must be migrated by reading from
-//! the old contract and writing to the new one at the application layer.
+//! * [`StellarSaveContract::upgrade_contract`] replaces the deployed Wasm via
+//!   `env.deployer().update_current_contract_wasm`, gated by
+//!   [`auth::require_admin`] and a monotonic version guard that rejects
+//!   downgrades and double-upgrades (`migration::require_upgrade_version_guard`).
+//! * Two independent version counters are tracked in persistent storage:
+//!   - `CONTRACT_VERSION` (`migration`) – the binary version, bumped on every
+//!     upgrade.
+//!   - `STORAGE_VERSION` (`storage`) – the storage *schema* version, bumped when
+//!     the on-chain data layout changes.
 //!
-//! The `migration` and `migrations` modules below provide *data-shape*
-//! migrations for storage written by earlier versions of this same contract
-//! (e.g. schema/version bumps), not WASM upgrades.
+//! Existing pool, contribution and payout storage is keyed by the contract
+//! instance, so an in-place upgrade preserves it; `migration::migrate` brings
+//! schema-v1 data forward to the current version and is invoked automatically
+//! by `upgrade_contract`. The admin can also trigger it explicitly with
+//! [`StellarSaveContract::migrate_storage`].
+//!
+//! When a future release introduces a new schema version, the new binary must
+//! expose a `migrate_vN_to_vM` step in `migration` so that `migrate_storage` can
+//! complete the migration under the new code.
 
 pub mod auth;
 // `clone` is an intended-but-unfinished feature: clone_group / CloneOverrides are
@@ -47,6 +66,7 @@ pub mod deadline;
 pub mod error;
 pub mod errors;
 pub mod events;
+pub mod fee;
 pub mod governance;
 pub mod group;
 pub mod helpers;
@@ -91,9 +111,15 @@ pub mod templates;
 // mod auto_contribution_tests;
 // mod invitation_tests;
 #[cfg(test)]
-pub mod test_utils;
+mod cei_tests;
 #[cfg(test)]
 mod escrow_property_tests;
+#[cfg(test)]
+mod resource_cost_tests;
+#[cfg(test)]
+mod storage_ttl_tests;
+#[cfg(test)]
+pub mod test_utils;
 // mod merge_tests;
 // mod migration_matrix_tests;
 // mod migration_tests;
@@ -113,8 +139,11 @@ mod zk_tests;
 pub use auth::{is_active_member, require_admin, require_creator, require_member};
 pub use contract::{StellarSaveContract, StellarSaveContractClient};
 pub use contribution::{ContributionPage, ContributionRecord};
-pub use error::{ContractResult, ErrorCategory, StellarSaveError};
-pub use errors::{ContractError, ErrorRecoveryStrategy};
+// `StellarSaveError` is a type alias for `ContractError`; both are re-exported
+// so callers depending on either name continue to compile.
+pub use errors::{
+    ContractError, ContractResult, ErrorCategory, ErrorRecoveryStrategy, StellarSaveError,
+};
 pub use events::EventEmitter;
 pub use events::*;
 pub use group::{Group, GroupStatus};
